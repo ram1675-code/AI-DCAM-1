@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+env/
+*.egg-info/
+dist/
+build/
+
+# Environment & Secrets
+.env
+backend/.env
+frontend/.env
+*.local
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# AI Weights & Runtime Storage
+*.pt
+*.onnx
+*.engine
+storage/incidents/*
+!storage/incidents/.gitkeep
+storage/uploads/*
+!storage/uploads/.gitkeep
+sample_videos/*.mp4
+sample_videos/*.avi
+sample_videos/*.mkv
+!sample_videos/.gitkeep
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

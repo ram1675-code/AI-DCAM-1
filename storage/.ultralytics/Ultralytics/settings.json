@@ -1,0 +1,19 @@
+{
+  "settings_version": "0.0.8",
+  "datasets_dir": "C:\\Software\\birthday wish code\\assets\\AI D-cam\\datasets",
+  "weights_dir": "weights",
+  "runs_dir": "runs",
+  "uuid": "0ae9dbe18704a0f588fdffa72ef7053a0ed0801afa6bdff6c9659c603725557a",
+  "sync": true,
+  "api_key": "",
+  "openai_api_key": "",
+  "clearml": true,
+  "comet": true,
+  "dvc": true,
+  "mlflow": true,
+  "raytune": true,
+  "tensorboard": false,
+  "wandb": false,
+  "vscode_msg": true,
+  "openvino_msg": true
+}
