@@ -1,0 +1,265 @@
+#include "esp_camera.h"
+#include "img_converters.h"
+#include <WiFi.h>
+#include "esp_http_server.h"
+
+const char* ssid     = "your network";
+const char* password = "password";
+
+// ======== TUNING ========
+#define FRAME_SIZE    FRAMESIZE_QVGA   // QQVGA 160x120 (fastest) | HQVGA 240x176 | QVGA 320x240
+#define JPEG_QUALITY  35               // software JPEG, 1-100 (higher = better quality, slower)
+#define XCLK_HZ       20000000         // if the picture has noise/lines, try 10000000
+#define JPG_BUF_SIZE  (64 * 1024)      // max size of one JPEG frame
+// ========================
+
+// AI-Thinker ESP32-CAM pins
+#define PWDN_GPIO_NUM   32
+#define RESET_GPIO_NUM  -1
+#define XCLK_GPIO_NUM    0
+#define SIOD_GPIO_NUM   26
+#define SIOC_GPIO_NUM   27
+#define Y9_GPIO_NUM     35
+#define Y8_GPIO_NUM     34
+#define Y7_GPIO_NUM     39
+#define Y6_GPIO_NUM     36
+#define Y5_GPIO_NUM     21
+#define Y4_GPIO_NUM     19
+#define Y3_GPIO_NUM     18
+#define Y2_GPIO_NUM      5
+#define VSYNC_GPIO_NUM  25
+#define HREF_GPIO_NUM   23
+#define PCLK_GPIO_NUM   22
+
+#define PART_BOUNDARY "123456789000000000000987654321"
+static const char* STREAM_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
+static const char* STREAM_PART =
+  "\r\n--" PART_BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
+
+httpd_handle_t web_httpd = NULL, stream_httpd = NULL;
+
+// ---------- shared frame state ----------
+static uint8_t *workBuf = NULL;            // only touched by camTask
+static uint8_t *sharedBuf = NULL;          // latest finished JPEG (guarded by mtx)
+static size_t   workLen = 0, sharedLen = 0;
+static bool     overflow = false;
+static volatile uint32_t frameId = 0;
+static volatile int viewers = 0;
+static SemaphoreHandle_t mtx;
+
+// JPEG encoder output callback: writes into the pre-allocated work buffer
+static size_t jpgCb(void *arg, size_t index, const void *data, size_t len) {
+  if (index + len > JPG_BUF_SIZE) { overflow = true; return 0; }
+  if (len) memcpy(workBuf + index, data, len);
+  workLen = index + len;
+  return len;
+}
+
+// Capture + encode task (runs on core 1, WiFi runs on core 0)
+static void camTask(void *) {
+  int failCount = 0;
+  for (;;) {
+    if (viewers <= 0) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }   // idle when nobody watches
+
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb) {
+      if (++failCount > 50) { Serial.println("Camera stuck, restarting"); ESP.restart(); }
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
+    failCount = 0;
+
+    bool ok;
+    workLen = 0; overflow = false;
+    if (fb->format == PIXFORMAT_JPEG) {
+      ok = fb->len <= JPG_BUF_SIZE;
+      if (ok) { memcpy(workBuf, fb->buf, fb->len); workLen = fb->len; }
+    } else {
+      ok = fmt2jpg_cb(fb->buf, fb->len, fb->width, fb->height, fb->format,
+                      JPEG_QUALITY, jpgCb, NULL);
+    }
+    esp_camera_fb_return(fb);                    // release camera buffer ASAP
+
+    if (ok && !overflow && workLen > 0) {
+      xSemaphoreTake(mtx, portMAX_DELAY);
+      uint8_t *t = workBuf; workBuf = sharedBuf; sharedBuf = t;   // swap, no copy
+      sharedLen = workLen;
+      frameId++;
+      xSemaphoreGive(mtx);
+    }
+    vTaskDelay(1);                               // let idle task / watchdog breathe
+  }
+}
+
+// Wait for a frame newer than *lastId and copy it into dst
+static bool fetchFrame(uint32_t *lastId, uint8_t *dst, size_t *len, uint32_t timeoutMs) {
+  uint32_t start = millis();
+  while (frameId == *lastId) {
+    if (millis() - start > timeoutMs) return false;
+    vTaskDelay(1);
+  }
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  memcpy(dst, sharedBuf, sharedLen);
+  *len = sharedLen;
+  *lastId = frameId;
+  xSemaphoreGive(mtx);
+  return true;
+}
+
+static esp_err_t index_handler(httpd_req_t *req) {
+  const char* html =
+    "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>ESP32-CAM</title></head>"
+    "<body style='background:#111;color:#eee;text-align:center;font-family:sans-serif'>"
+    "<h2>ESP32-CAM Live Stream</h2>"
+    "<img id='v' style='width:100%;max-width:640px;border-radius:8px;image-rendering:auto'>"
+    "<p><a style='color:#6cf' href='/capture' target='_blank'>Take photo</a></p>"
+    "<script>document.getElementById('v').src='http://'+location.hostname+':81/stream';</script>"
+    "</body></html>";
+  httpd_resp_set_type(req, "text/html");
+  return httpd_resp_send(req, html, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t capture_handler(httpd_req_t *req) {
+  uint8_t *buf = (uint8_t *)ps_malloc(JPG_BUF_SIZE);
+  if (!buf) { httpd_resp_send_500(req); return ESP_FAIL; }
+  size_t len = 0;
+  uint32_t id = frameId;                         // wait for a fresh frame
+  viewers++;
+  bool ok = fetchFrame(&id, buf, &len, 2000);
+  viewers--;
+  esp_err_t res = ESP_FAIL;
+  if (ok) {
+    httpd_resp_set_type(req, "image/jpeg");
+    res = httpd_resp_send(req, (const char *)buf, len);
+  } else {
+    httpd_resp_send_500(req);
+  }
+  free(buf);
+  return res;
+}
+
+static esp_err_t stream_handler(httpd_req_t *req) {
+  esp_err_t res = httpd_resp_set_type(req, STREAM_TYPE);
+  if (res != ESP_OK) return res;
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+  uint8_t *buf = (uint8_t *)ps_malloc(JPG_BUF_SIZE);   // one allocation per connection
+  if (!buf) return ESP_FAIL;
+
+  char part[128];
+  size_t len = 0;
+  uint32_t id = frameId, frames = 0, t0 = millis();
+  viewers++;
+
+  while (true) {
+    if (!fetchFrame(&id, buf, &len, 3000)) { res = ESP_FAIL; break; }
+    size_t hlen = snprintf(part, sizeof(part), STREAM_PART, (unsigned)len);
+    res = httpd_resp_send_chunk(req, part, hlen);
+    if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char *)buf, len);
+    if (res != ESP_OK) break;                    // client left
+
+    if (++frames % 50 == 0) {
+      float fps = 50000.0f / (millis() - t0);
+      Serial.printf("FPS: %.1f | JPEG: %u bytes | heap: %u | psram: %u\n",
+                    fps, (unsigned)len, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+      t0 = millis();
+    }
+  }
+
+  viewers--;
+  free(buf);
+  return res;
+}
+
+void startServers() {
+  httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+  cfg.stack_size         = 8192;
+  cfg.lru_purge_enable   = true;
+  cfg.recv_wait_timeout  = 5;
+  cfg.send_wait_timeout  = 5;
+  cfg.server_port = 80;
+  httpd_uri_t idx = { "/",        HTTP_GET, index_handler,   NULL };
+  httpd_uri_t cap = { "/capture", HTTP_GET, capture_handler, NULL };
+  if (httpd_start(&web_httpd, &cfg) == ESP_OK) {
+    httpd_register_uri_handler(web_httpd, &idx);
+    httpd_register_uri_handler(web_httpd, &cap);
+  }
+  cfg.server_port = 81; cfg.ctrl_port += 1;
+  httpd_uri_t str = { "/stream", HTTP_GET, stream_handler, NULL };
+  if (httpd_start(&stream_httpd, &cfg) == ESP_OK) httpd_register_uri_handler(stream_httpd, &str);
+}
+
+void setup() {
+  Serial.begin(115200);
+  setCpuFrequencyMhz(240);
+
+  if (!psramFound()) {
+    Serial.println("No PSRAM found! Select an ESP32 board with PSRAM enabled.");
+    delay(3000); ESP.restart();
+  }
+
+  camera_config_t config = {};
+  config.ledc_channel = LEDC_CHANNEL_0;  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;  config.pin_d1 = Y3_GPIO_NUM;  config.pin_d2 = Y4_GPIO_NUM;  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;  config.pin_d5 = Y7_GPIO_NUM;  config.pin_d6 = Y8_GPIO_NUM;  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk = XCLK_GPIO_NUM;   config.pin_pclk = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM; config.pin_href = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM; config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn = PWDN_GPIO_NUM;   config.pin_reset = RESET_GPIO_NUM;
+  config.xclk_freq_hz = XCLK_HZ;
+
+  config.pixel_format = PIXFORMAT_RGB565;          // GC2145 has no hardware JPEG
+  config.frame_size   = FRAME_SIZE;
+  config.jpeg_quality = 12;                        // unused for RGB565
+  config.fb_count     = 2;
+  config.fb_location  = CAMERA_FB_IN_PSRAM;
+  config.grab_mode    = CAMERA_GRAB_LATEST;
+
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK) {
+    Serial.printf("Camera init failed 0x%x - restarting\n", err);
+    delay(2000); ESP.restart();
+  }
+
+  sensor_t *s = esp_camera_sensor_get();
+  Serial.printf("Sensor PID: 0x%04x\n", s->id.PID);   // GC2145 should show 0x2145
+  // s->set_vflip(s, 1); s->set_hmirror(s, 1);       // uncomment if upside-down/mirrored
+
+  mtx = xSemaphoreCreateMutex();
+  workBuf   = (uint8_t *)ps_malloc(JPG_BUF_SIZE);
+  sharedBuf = (uint8_t *)ps_malloc(JPG_BUF_SIZE);
+  if (!workBuf || !sharedBuf || !mtx) {
+    Serial.println("Buffer allocation failed - restarting");
+    delay(2000); ESP.restart();
+  }
+  xTaskCreatePinnedToCore(camTask, "cam", 10240, NULL, 3, NULL, 1);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);                            // power-save off = steadier FPS
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting");
+  uint32_t t = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(400); Serial.print(".");
+    if (millis() - t > 20000) { Serial.println("\nWiFi timeout, restarting"); ESP.restart(); }
+  }
+  Serial.println();
+  startServers();
+  Serial.print("Open: http://"); Serial.println(WiFi.localIP());
+}
+
+void loop() {
+  // WiFi watchdog: reconnect if the link drops
+  static uint32_t lastOk = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    lastOk = millis();
+  } else {
+    Serial.println("WiFi lost, reconnecting...");
+    WiFi.disconnect();
+    WiFi.begin(ssid, password);
+    if (millis() - lastOk > 60000) ESP.restart();  // give up after 1 min
+  }
+  delay(5000);
+}
